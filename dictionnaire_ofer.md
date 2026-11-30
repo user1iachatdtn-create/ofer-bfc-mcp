@@ -58,6 +58,10 @@ Préfixe = gisement, suffixe = classe de taille ; `nbt` = nombre, `sft` = surfac
 ## Artificialisation
 - `ocsenaf_a` / `ocsenaf_b` : surface non artificialisée (OCS GE IGN) 2010-11 / 2017-18.
 
+## Règles de requête
+- Pour le portrait d'un territoire, utiliser d'abord l'outil `portrait_territoire` (indicateurs déjà libellés).
+- Jamais de `SELECT *` : nommer les colonnes utiles (25 au plus). Chaque ligne revient en {colonne: valeur}.
+
 ## Règles de réponse
 1. Citer le millésime (2026), l'échelle et la variable utilisée, avec son libellé en clair.
 2. Montrer la requête exécutée.
