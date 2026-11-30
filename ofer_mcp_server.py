@@ -4,7 +4,8 @@ Charge les 4 jeux d'indicateurs (millésime 2026) depuis l'API Data4Citizen d'of
 dans DuckDB, puis expose trois outils à un assistant IA (Claude, ou tout client MCP) :
   - decrire_donnees()        -> couche sémantique (dictionnaire_ofer.md)
   - trouver_territoire(nom)  -> résout « Grand Dole » en « CA du Grand Dole »
-  - requete_sql(sql)         -> exécute un SELECT en lecture seule
+  - portrait_territoire(nom) -> indicateurs clés d'un territoire, libellés en clair
+  - requete_sql(sql)         -> exécute un SELECT en lecture seule (25 colonnes au plus)
 
 Installation : aucune si vous utilisez uv (voir la configuration Claude Desktop).
 Diagnostic    : uv run --with "mcp>=2" --with duckdb --with httpx --with truststore python ofer_mcp_server.py --test
@@ -51,6 +52,7 @@ DOSSIER = Path(__file__).resolve().parent
 DICTIONNAIRE = (DOSSIER / "dictionnaire_ofer.md").read_text(encoding="utf-8")
 CACHE = Path(os.environ.get("OFER_CACHE_DIR", DOSSIER)) / "ofer_cache.duckdb"
 MAX_LIGNES = 200
+MAX_COLONNES = 25
 MAX_AGE_JOURS = 7
 DELAI_REQUETE_S = 20
 VERROU = threading.Lock()  # une requête à la fois sur la base
@@ -210,7 +212,9 @@ def _trouver(nom: str) -> list[dict]:
 @mcp.tool()
 def requete_sql(sql: str) -> dict:
     """Exécute une requête SELECT (DuckDB) sur les tables sites, communes, epci, region.
-    Renvoie au plus 200 lignes. Toujours afficher la requête à l'utilisateur avec la réponse."""
+    Nommer les colonnes voulues (pas de SELECT *, 25 colonnes au plus) ; au plus 200 lignes.
+    Chaque ligne revient sous forme {colonne: valeur}. Pour un portrait d'un territoire,
+    préférer l'outil portrait_territoire. Afficher la requête à l'utilisateur avec la réponse."""
     with VERROU:
         return _requete(sql)
 
@@ -228,6 +232,9 @@ def _requete(sql: str) -> dict:
     try:
         cur = db.execute(f"SELECT * FROM ({s}) LIMIT {MAX_LIGNES + 1}")
         cols = [d[0] for d in cur.description]
+        if len(cols) > MAX_COLONNES:
+            return {"erreur": f"La requête renvoie {len(cols)} colonnes : en nommer {MAX_COLONNES} au plus "
+                              "(pas de SELECT *). Voir decrire_donnees, ou utiliser portrait_territoire."}
         lignes = cur.fetchall()
     except duckdb.InterruptException:
         return {"erreur": f"Requête interrompue au bout de {DELAI_REQUETE_S} s : la simplifier."}
@@ -236,10 +243,118 @@ def _requete(sql: str) -> dict:
     finally:
         minuteur.cancel()
     return {
-        "colonnes": cols,
-        "lignes": [list(l) for l in lignes[:MAX_LIGNES]],
+        "lignes": [{c: arrondir(v) for c, v in zip(cols, l)} for l in lignes[:MAX_LIGNES]],
+        "nb_lignes": min(len(lignes), MAX_LIGNES),
         "tronque": len(lignes) > MAX_LIGNES,
         "millesime": "2026",
+    }
+
+
+def arrondir(v):
+    """Arrondit les nombres décimaux pour des réponses lisibles (2 décimales, 4 sous 1)."""
+    if isinstance(v, float):
+        if v == int(v) and abs(v) < 1e15:
+            return int(v)
+        return round(v, 2) if abs(v) >= 1 else round(v, 4)
+    return v
+
+
+# --- Portrait d'un territoire : les indicateurs clés, libellés en clair ---------------------
+INDICATEURS = [  # (variable, libellé, unité)
+    ("nbse", "Nombre de sites économiques", "sites"),
+    ("nbsest01", "dont zones d'activités (ZAE)", "sites"),
+    ("nbsest02", "dont sites historiques", "sites"),
+    ("nbsest03", "dont établissements isolés", "sites"),
+    ("nbsest04", "dont réserves foncières (zones AU)", "sites"),
+    ("sfse", "Surface des sites économiques", "ha"),
+    ("fesfmf01", "Surface en maîtrise foncière publique", "ha"),
+    ("fesfmf02", "Surface en maîtrise foncière privée", "ha"),
+    ("indispo1c", "Disponible immédiatement à la vente (viabilisé, public)", "ha"),
+    ("indispo1r", "Viabilisé mais réservé ou sous promesse", "ha"),
+    ("indispo2", "Réserves publiques mobilisables à moyen terme", "ha"),
+    ("indispo3", "Réserves foncières des entreprises", "ha"),
+    ("fesfocc02", "Friches", "ha"),
+    ("fesfocc10", "Surface vacante", "ha"),
+    ("insfsu", "Surface utile", "ha"),
+    ("insfsused", "Surface utile utilisée", "ha"),
+    ("insfsuva", "Surface utile vacante", "ha"),
+    ("i1c_nbt10hap", "Tènements viabilisés disponibles de 10 ha ou plus", "nombre"),
+    ("i1c_nbt5_10ha", "Tènements viabilisés disponibles de 5 à 10 ha", "nombre"),
+    ("i1c_nbt2_5ha", "Tènements viabilisés disponibles de 2 à 5 ha", "nombre"),
+    ("i1c_nbt1_2ha", "Tènements viabilisés disponibles de 1 à 2 ha", "nombre"),
+    ("i2_nbt10hap", "Tènements en réserve publique de 10 ha ou plus", "nombre"),
+    ("i2_nbt5_10ha", "Tènements en réserve publique de 5 à 10 ha", "nombre"),
+    ("etab", "Établissements", "nombre"),
+    ("emploi", "Emplois estimés (AER)", "emplois"),
+]
+ECHELLES = {  # échelle -> colonne de filtre dans sites
+    "epci": "lib_epci", "departement": "nom_dep", "scot": "scot", "zone_emploi": "libze2020",
+    "territoire_industrie": "lib_ti", "pays_petr": "nom_terrpr",
+}
+
+
+@mcp.tool()
+def portrait_territoire(nom: str) -> dict:
+    """Portrait foncier d'un territoire (EPCI, département, SCoT, zone d'emploi, Territoire
+    d'industrie, Pays/PETR) : indicateurs clés libellés en clair et 5 sites à plus fort potentiel.
+    Le nom peut être approximatif (« Grand Dole », « Doubs »). Renvoie aussi les requêtes SQL utilisées."""
+    with VERROU:
+        return _portrait(nom)
+
+
+def _portrait(nom: str) -> dict:
+    if (err := pret()):
+        return {"erreur": err}
+    trouves = [t for t in _trouver(nom) if t.get("champ") in ECHELLES.values()]
+    if not trouves:
+        return {"erreur": f"Aucun territoire trouvé pour « {nom} ». Essayer trouver_territoire."}
+    exact = [t for t in trouves if t["valeur"].lower() == nom.lower()]
+    choix = (exact or trouves)[0]
+    echelle = next(e for e, c in ECHELLES.items() if c == choix["champ"])
+    valeur = choix["valeur"]
+    dispo = lambda table: {c for (c,) in db.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_name = ?", [table]).fetchall()}
+    if echelle == "epci" and "lib_epci" in dispo("epci"):
+        cols = [v for v, _, _ in INDICATEURS if v in dispo("epci")]
+        sql = f"SELECT {', '.join(cols)} FROM epci WHERE lib_epci = '{valeur}'"
+        ligne = db.execute(f"SELECT {', '.join(cols)} FROM epci WHERE lib_epci = ?", [valeur]).fetchone()
+    else:
+        presents = dispo("sites")
+        def expression(v):
+            if v == "nbse":
+                return "COUNT(*)"
+            if v.startswith("nbsest"):  # compte par typologie de site (notr)
+                return f"COUNT_IF(notr LIKE '{v[-1]} -%')"
+            return f"SUM({v})"
+        cols = [v for v, _, _ in INDICATEURS if v in presents or v.startswith("nbse")]
+        expr = [expression(v) for v in cols]
+        sql = (f"SELECT {', '.join(f'{e} AS {v}' for e, v in zip(expr, cols))} "
+               f"FROM sites WHERE {choix['champ']} = '{valeur}'")
+        ligne = db.execute(f"SELECT {', '.join(expr)} FROM sites WHERE {choix['champ']} = ?", [valeur]).fetchone()
+    if ligne is None:
+        return {"erreur": f"Pas de données pour {valeur}."}
+    vals = dict(zip(cols, ligne))
+    libelles = {v: (l, u) for v, l, u in INDICATEURS}
+    indicateurs = [{"indicateur": libelles[c][0], "valeur": arrondir(vals[c]), "unite": libelles[c][1],
+                    "variable": c} for c in cols]
+    if vals.get("insfsu"):
+        indicateurs.append({"indicateur": "Taux d'utilisation de la surface utile",
+                            "valeur": round(100 * (vals.get("insfsused") or 0) / vals["insfsu"], 1),
+                            "unite": "%", "variable": "insfsused / insfsu"})
+    sql_sites = (f"SELECT site_nom, notr, sfse, indispo1c, indispo2, emploi FROM sites "
+                 f"WHERE {choix['champ']} = '{valeur}' ORDER BY indispo1c + indispo2 DESC LIMIT 5")
+    cur = db.execute(f"SELECT site_nom, notr, sfse, indispo1c, indispo2, emploi FROM sites "
+                     f"WHERE {choix['champ']} = ? ORDER BY indispo1c + indispo2 DESC LIMIT 5", [valeur])
+    noms = [d[0] for d in cur.description]
+    sites = [{n: arrondir(v) for n, v in zip(noms, l)} for l in cur.fetchall()]
+    autres = [t["valeur"] for t in trouves if t is not choix][:5]
+    return {
+        "territoire": valeur, "echelle": echelle, "millesime": "2026",
+        "source": "epci (chiffres officiels)" if echelle == "epci" else "somme des sites",
+        "indicateurs": indicateurs,
+        "sites_plus_fort_potentiel": sites,
+        "requetes_sql": [sql, sql_sites],
+        "autres_territoires_proches": autres,
     }
 
 
